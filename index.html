@@ -1829,7 +1829,7 @@ html.hz-kilit .sohbet-panel {
   <div class="ugrid">
     <div class="ucard gen" id="genCard">
       <h3>Genel toplam (herkesin girdiği sayılar)</h3>
-      <div class="bar"><button id="aggResim" type="button" class="alt sm">Resim olarak kaydet</button></div>
+      <div class="bar"><button id="aggResim" type="button" class="alt sm">Resim olarak kaydet</button> <button id="aggGif" type="button" class="alt sm">GIF olarak kaydet</button></div>
       <div id="agg" class="scroll"></div>
     </div>
     <div id="users"></div>
@@ -2481,11 +2481,67 @@ function fillMine() {
   siralaMine();
 }
 
+
+// ---- Renkli GIF kodlayıcı (tek kare): canvas -> GIF baytları ----
+function gifKodla(cv) {
+  const w = cv.width, h = cv.height, d = cv.getContext("2d").getImageData(0, 0, w, h).data, n = w * h;
+  const px = new Uint32Array(n), cnt = new Map();
+  for (let i = 0, j = 0; i < n; i++, j += 4) { const k = (d[j] << 16) | (d[j + 1] << 8) | d[j + 2]; px[i] = k; cnt.set(k, (cnt.get(k) || 0) + 1); }
+  const keys = [...cnt.keys()].sort((a, b) => cnt.get(b) - cnt.get(a)), pal = [];
+  if (keys.length <= 256) keys.forEach(k => pal.push(k));
+  else {
+    keys.slice(0, 40).forEach(k => pal.push(k));
+    const rest = keys.slice(40).map(k => [k >> 16 & 255, k >> 8 & 255, k & 255, cnt.get(k)]);
+    const boxes = [rest];
+    while (boxes.length < 256 - 40) {
+      let bi = -1, best = 0, ch = 0;
+      boxes.forEach((b, i) => { if (b.length < 2) return; const mn = [255, 255, 255], mx = [0, 0, 0];
+        b.forEach(c => { for (let q = 0; q < 3; q++) { if (c[q] < mn[q]) mn[q] = c[q]; if (c[q] > mx[q]) mx[q] = c[q]; } });
+        for (let q = 0; q < 3; q++) { const r = mx[q] - mn[q]; if (r > best) { best = r; bi = i; ch = q; } } });
+      if (bi < 0) break;
+      const b = boxes[bi]; b.sort((x, y) => x[ch] - y[ch]);
+      const mid = b.length >> 1; boxes.splice(bi, 1, b.slice(0, mid), b.slice(mid));
+    }
+    boxes.forEach(b => { let t = 0, r = 0, g = 0, bl = 0; b.forEach(c => { t += c[3]; r += c[0] * c[3]; g += c[1] * c[3]; bl += c[2] * c[3]; }); if (t) pal.push((Math.round(r / t) << 16) | (Math.round(g / t) << 8) | Math.round(bl / t)); });
+  }
+  while (pal.length < 256) pal.push(0);
+  const idx = new Map();
+  keys.forEach(k => { let bi = 0, bd = 1e12; const r = k >> 16 & 255, g = k >> 8 & 255, b = k & 255;
+    for (let i = 0; i < pal.length; i++) { const p = pal[i], dr = r - (p >> 16 & 255), dg = g - (p >> 8 & 255), db = b - (p & 255), dd = dr * dr + dg * dg + db * db; if (dd < bd) { bd = dd; bi = i; if (!dd) break; } }
+    idx.set(k, bi); });
+  const out = [];
+  const u16 = v => out.push(v & 255, v >> 8 & 255);
+  "GIF89a".split("").forEach(ch => out.push(ch.charCodeAt(0)));
+  u16(w); u16(h); out.push(0xF7, 0, 0);
+  pal.forEach(p => out.push(p >> 16 & 255, p >> 8 & 255, p & 255));
+  out.push(0x2C); u16(0); u16(0); u16(w); u16(h); out.push(0);
+  const mcs = 8; out.push(mcs);
+  const bytes = []; let cur = 0, sh = 0, size = mcs + 1, next = (1 << mcs) + 2;
+  const CLEAR = 1 << mcs, EOI = CLEAR + 1;
+  const emit = code => { cur |= code << sh; sh += size; while (sh >= 8) { bytes.push(cur & 255); cur >>>= 8; sh -= 8; } };
+  let table = new Map(); emit(CLEAR);
+  let ib = idx.get(px[0]);
+  for (let i = 1; i < n; i++) {
+    const k = idx.get(px[i]), key = (ib << 8) | k, v = table.get(key);
+    if (v === undefined) {
+      emit(ib);
+      if (next === 4096) { emit(CLEAR); next = EOI + 1; size = mcs + 1; table = new Map(); }
+      else { if (next >= (1 << size)) size++; table.set(key, next++); }
+      ib = k;
+    } else ib = v;
+  }
+  emit(ib); emit(EOI); if (sh > 0) bytes.push(cur & 255);
+  for (let i = 0; i < bytes.length; i += 255) { const len = Math.min(255, bytes.length - i); out.push(len); for (let j = 0; j < len; j++) out.push(bytes[i + j]); }
+  out.push(0, 0x3B);
+  return new Uint8Array(out);
+}
+
 // Tabloyu (çerçeveyi) tam kırpılmış, yüksek çözünürlüklü PNG olarak kaydet.
 // Telefonda paylaşım menüsü (WhatsApp vb.) açılır, olmazsa indirir. Renkler ekrandaki görünümle aynıdır.
-function tabloResim(tbl, baslik, dosya) {   // başarılı kaydedilirse/paylaşılırsa true döner (Promise)
+function tabloResim(tbl, baslik, dosya, bicim) {
+  const gif = bicim === "gif";   // başarılı kaydedilirse/paylaşılırsa true döner (Promise)
   if (!tbl) { msg("Kaydedilecek tablo yok."); return Promise.resolve(false); }
-  const r0 = tbl.getBoundingClientRect(), m = 6, sc = 4;           // m: ince kenar payı, sc: çözünürlük çarpanı
+  const r0 = tbl.getBoundingClientRect(), m = gif ? 10 : 6, sc = gif ? 3 : 4;           // m: ince kenar payı, sc: çözünürlük çarpanı
   const bh = baslik ? 38 : 0;                                       // üstte kullanıcı adı şeridi (resimde ad görünsün)
   const W = Math.ceil(r0.width + m * 2), H = Math.ceil(r0.height + m * 2 + bh);
   const cv = document.createElement("canvas"); cv.width = W * sc; cv.height = H * sc;
@@ -2508,23 +2564,26 @@ function tabloResim(tbl, baslik, dosya) {   // başarılı kaydedilirse/paylaş�
     c.fillStyle = cs.color; c.font = "800 " + Math.round(parseFloat(cs.fontSize) * 1.12) + "px system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif"; // kalın ve biraz büyük yazı
     c.fillText(cell.textContent, x + w / 2, y + h / 2);
   });
-  const ad = (dosya + "-" + secili).toLocaleLowerCase("tr").replace(/[^a-z0-9ğüşıöç_-]+/gi, "-").replace(/-+/g, "-") + ".png";
+  if (gif) { const th1 = tbl.querySelector("th"), fc = th1 ? getComputedStyle(th1).backgroundColor : "#3159b7";
+    c.strokeStyle = fc; c.lineWidth = 5; c.strokeRect(2.5, 2.5, W - 5, H - 5); }   // dış çerçeve
+  const ad = (dosya + "-" + secili).toLocaleLowerCase("tr").replace(/[^a-z0-9ğüşıöç_-]+/gi, "-").replace(/-+/g, "-") + (gif ? ".gif" : ".png");
   return new Promise(done => {
     const indir = blob => {
       const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = ad;
       document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
       msg("Resim kaydedildi: " + ad); done(true);
     };
-    cv.toBlob(blob => {
+    ((cb) => { if (!gif) { cv.toBlob(cb, "image/png"); return; } let b = null; try { b = new Blob([gifKodla(cv)], { type: "image/gif" }); } catch (e) { console.error(e); } cb(b); })(blob => {
       if (!blob) { msg("Resim oluşturulamadı."); done(false); return; }
-      const f = new File([blob], ad, { type: "image/png" });
+      const f = new File([blob], ad, { type: gif ? "image/gif" : "image/png" });
       if (navigator.canShare && navigator.canShare({ files: [f] })) {
         navigator.share({ files: [f], title: baslik || "Tablo" }).then(() => { msg("Resim paylaşıldı."); done(true); }).catch(e => { if (e && e.name !== "AbortError") indir(blob); else done(false); });
       } else indir(blob);
-    }, "image/png");
+    });
   });
 }
 $("aggResim").onclick = () => tabloResim($("agg").querySelector("table"), "Genel toplam", "genel-toplam");
+$("aggGif").onclick = () => tabloResim($("agg").querySelector("table"), "Genel toplam", "genel-toplam", "gif");
 
 // ================= TONAJ KONTROLÜ: gereken düğüm = makine tonajı / 45 =================
 // Tonajlar "Makine Listesi" sayfasının kaydından (makine_listesi tablosu) okunur; makine adı 3, S3 veya s3 yazılabilir.
@@ -2937,7 +2996,7 @@ function renderShared() {
     // Kontrol, birleştirilmiş satırlar üzerinde değil gerçek kayıt satırları üzerinde yapılmalı.
     if (!hamListe.length || !hamListe.some(r => COLS.some(k => r[k] != null && String(r[k]).trim() !== "") || r.atilan != null)) return;
     const wrap = el("div", "scroll"), tbl = el("table"), head = el("thead"), hr = el("tr");
-    const aTablo = gorAyar.abATablo !== false, bTablo = gorAyar.abBTablo !== false, tabletAcik = gorAyar.tabletOkunmayan === true;
+    const tabletAcik = gorAyar.tabletOkunmayan === true, aTablo = tabletAcik && gorAyar.abATablo !== false, bTablo = tabletAcik && gorAyar.abBTablo !== false;   // tablet modu kapalıysa A/B sütunları kapalı
     ["MAKİNE"].concat(aTablo ? ["A"] : [], bTablo ? ["B"] : [], ["TOPLAM"], tabletAcik ? ["OKUNAN", "OKUNMAYAN"] : []).forEach(h => hr.append(el("th", "", h)));
     head.append(hr); tbl.append(head);
     const body = el("tbody"); let total = 0;
@@ -2954,6 +3013,7 @@ function renderShared() {
     ft.append(el("td", "", "TOPLAM")); if(aTablo) ft.append(el("td", "", "")); if(bTablo) ft.append(el("td", "", "")); ft.append(el("td", "", fmt(total))); if (tabletAcik) { const ta = list.reduce((p,x)=>p+(Number(x.atilan)||0),0), tu = list.reduce((p,x)=>p+(x.atilan==null?0:Math.max(0,Number(x.atilan)-(Number(x.total)||0))),0); ft.append(el("td", "", fmt(ta)), el("td", "tablet-fark", fmt(tu))); } body.append(ft);
     tbl.append(body); wrap.append(tbl);
     const rb = el("button", "alt sm", "Resim olarak kaydet"); rb.type = "button";
+    const gb = el("button", "alt sm", "GIF olarak kaydet"); gb.type = "button";
     const krBtn = el("button", "alt sm", "📊 Rekor / Özet"); krBtn.type = "button";
     krBtn.onclick = (e) => { e.stopPropagation(); try { window.kisiRekorGoster(uid, u.ad || ""); } catch (err) { console.error(err); } };
     const benim = uid === myId();
@@ -2966,9 +3026,18 @@ function renderShared() {
       const ok = await tabloResim(tbl, u.ad || "", "makine-tablosu-" + (u.ad || ""));
       if (ok && dondurulacak) await tabloyuDondur();
     };
+    gb.onclick = async () => {
+      const dondurulacak = benim && !!me && duzenlenir() && gorAyar.tabloDondur !== false;
+      if (dondurulacak) {
+        if (!navigator.onLine) { alert("İnternet yokken resim kaydedilip tablo dondurulamaz. Bağlantı gelince tekrar deneyin."); return; }
+        if (!confirm("Tablo GIF olarak kaydedilecek ve ardından bu vardiyanın tablosu dondurulacak; hiçbir değişiklik yapılamayacak. Devam edilsin mi?")) return;
+      }
+      const ok = await tabloResim(tbl, u.ad || "", "makine-tablosu-" + (u.ad || ""), "gif");
+      if (ok && dondurulacak) await tabloyuDondur();
+    };
     const satirKutu = el("div", "u-row"), sol = el("div", "u-sol"), sag = el("div", "u-ozet hide");
     sag.dataset.uid = uid;
-    sol.append(wrap, rb, krBtn); satirKutu.append(sol, sag); card.append(satirKutu); box.append(card);
+    sol.append(wrap, rb, gb, krBtn); satirKutu.append(sol, sag); card.append(satirKutu); box.append(card);
     grand += total;
   });
   try { ozetKartlar(); } catch (e) {}
@@ -2976,14 +3045,14 @@ function renderShared() {
   if (agg.size) {
     const tbl = el("table"), head = el("thead"), hr = el("tr"), body = el("tbody");
     const TN = tonajHazir(), kt = TN ? tonajToplamlari(agg) : {}, R = TN ? tonajRapor(kt) : null;
-    (TN ? ["MAKİNE","A","B","TOPLAM","GEREKEN","DURUM"] : ["MAKİNE","A","B","TOPLAM"]).concat(gorAyar.tabletOkunmayan ? ["OKUNAN","OKUNMAYAN"] : []).forEach(h => hr.append(el("th", "", h))); head.append(hr); tbl.append(head);
+    (TN ? ["MAKİNE","A","B","TOPLAM","GEREKEN","DURUM"] : ["MAKİNE","A","B","TOPLAM"]).filter(h => (h !== "A" && h !== "B") || gorAyar.tabletOkunmayan === true).concat(gorAyar.tabletOkunmayan ? ["OKUNAN","OKUNMAYAN"] : []).forEach(h => hr.append(el("th", "", h))); head.append(hr); tbl.append(head);
     [...agg.values()].sort((a, b) => adKar(a.nm === "(adsız)" ? "" : a.nm, b.nm === "(adsız)" ? "" : b.nm)).forEach(x => {
-      const tr = el("tr"); tr.append(el("td", "sn", x.nm), el("td", "t", x.ab?fmt(x.a):"—"), el("td", "t", x.ab?fmt(x.b):"—"), el("td", "t", fmt(x.s)));
+      const tr = el("tr"); tr.append(el("td", "sn", x.nm)); if (gorAyar.tabletOkunmayan === true) tr.append(el("td", "t", x.ab?fmt(x.a):"—"), el("td", "t", x.ab?fmt(x.b):"—")); tr.append(el("td", "t", fmt(x.s)));
       if (TN) { const d = tonajDurum(x.nm, kt); tr.append(el("td", "t", d.gereken == null ? "" : fmt(d.gereken)), el("td", "tn-d " + d.sinif, d.metin)); }
       if (gorAyar.tabletOkunmayan) { const f = x.atilanVar ? x.atilan - x.s : null; tr.append(el("td", "t", x.atilanVar ? fmt(x.atilan) : "—"), el("td", "t tablet-fark " + (f != null && f <= 0 ? "tamam" : ""), f == null ? "—" : (f > 0 ? fmt(f) : (f < 0 ? fmt(f) + " fazla" : "0")))); }
       body.append(tr);
     });
-    const ft = el("tr", "tot"); ft.append(el("td", "", "GENEL TOPLAM"), el("td", "", ""), el("td", "", ""), el("td", "", fmt(grand)));
+    const ft = el("tr", "tot"); ft.append(el("td", "", "GENEL TOPLAM")); if (gorAyar.tabletOkunmayan === true) ft.append(el("td", "", ""), el("td", "", "")); ft.append(el("td", "", fmt(grand)));
     if (TN) ft.append(el("td", "", fmt(R.topGer)), el("td", "", R.eksik.length ? R.eksik.length + " makine eksik" : "✓ Tamam"));
     if (gorAyar.tabletOkunmayan) { const ta = [...agg.values()].reduce((p,x)=>p+x.atilan,0), tu = [...agg.values()].reduce((p,x)=>p+(x.atilanVar?Math.max(0,x.atilan-x.s):0),0); ft.append(el("td", "", fmt(ta)), el("td", "tablet-fark", fmt(tu))); }
     body.append(ft);
